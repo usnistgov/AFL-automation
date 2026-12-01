@@ -1,12 +1,21 @@
-from AFL.automation.loading.SyringePump import SyringePump
-from AFL.automation.loading.SerialDevice import SerialDevice
+import re
 import time
+
+from AFL.automation.loading.NewEraSerialDevice import (
+    NewEraSerialDevice,
+    PumpCommandError,
+    _parse_reply,
+)
+from AFL.automation.loading.SyringePump import SyringePump
+from AFL.automation.shared.exceptions import NoDeviceFoundException, SerialCommsException
+
 
 class NE1kSyringePump(SyringePump):
 
     def __init__(self,port,syringe_id_mm,syringe_volume,baud=9600,daisy_chain=None,pumpid=None,flow_delay=5):
         '''
-            Initializes and verifies connection to a New Era 1000 syringe pump.
+            Initializes and verifies connection to a New Era 1000 syringe pump
+            configured for Basic (not Safe) serial mode.
 
             port = serial port reference
 
@@ -35,39 +44,44 @@ class NE1kSyringePump(SyringePump):
         self.name = 'NE1kSyringePump'
         self.pumpid = pumpid
         self.flow_delay = flow_delay
-        if daisy_chain is not None:
+        owns_port = daisy_chain is None
+        if not owns_port:
             self.serial_device = daisy_chain.serial_device
         else:
-            self.serial_device = SerialDevice(port,baudrate=baud,timeout=0.5)
+            self.serial_device = NewEraSerialDevice(port, baudrate=baud, timeout=0.5)
 
-        # try to connect
-
-        if self.pumpid is None:
-            for i in range(75):
-                   if len(self.serial_device.sendCommand('%iADR\x0D'%i))>0:
-                    self.pumpid = i
+        try:
+            addresses = range(75) if pumpid is None else (pumpid,)
+            for address in addresses:
+                if self.serial_device.probe_address(address):
+                    self.pumpid = address
                     break
-        else:
-            if len(self.serial_device.sendCommand('%iADR\x0D'%self.pumpid))==0:
-                raise NoDeviceFoundException
+            else:
+                raise NoDeviceFoundException("No New Era Basic-mode reply at the requested address(es)")
 
-
-        assert self.pumpid is not None, "Error: no answer from any of the first 75 pumps.  Is speed correct?"
-          # reset diameter
-        self.syringe_id_mm = syringe_id_mm
-        self.syringe_volume = syringe_volume
-
-        self.stop()#stop the pump
-        self.serial_device.sendCommand('%iDIA %.02f\x0D'%(self.pumpid,syringe_id_mm)) #set the diameter
-        readback = self.serial_device.sendCommand('%iDIA\x0D'%self.pumpid) #readback
-        dia = float(readback[4:-1])
-        assert dia==syringe_id_mm, "Warning: syringe diameter set failed.  Commanded diameter "+str(syringe_id_mm)+", read back "+str(dia)
+            self.syringe_id_mm = syringe_id_mm
+            self.syringe_volume = syringe_volume
+            self.stop()
+            self.serial_device.sendCommand('%iDIA %.02f\x0D' % (self.pumpid, syringe_id_mm))
+            readback = self.serial_device.sendCommand('%iDIA\x0D' % self.pumpid)
+            _, _, data = _parse_reply(readback)
+            dia = float(data)
+            if dia != syringe_id_mm:
+                raise ValueError(f"Syringe diameter set failed: commanded {syringe_id_mm}, read back {dia}")
+        except BaseException:
+            if owns_port:
+                self.serial_device.serialport.close()
+            raise
 
     def stop(self):
         '''
         Abort the current dispense/withdraw action. Equivalent to pressing stop button on panel.
         '''
-        self.serial_device.sendCommand('%iSTP\x0D'%self.pumpid,questionmarkOK=True) 
+        try:
+            self.serial_device.sendCommand('%iSTP\x0D' % self.pumpid)
+        except PumpCommandError as exc:
+            if (exc.status, exc.data) != ('S', '?NA'):
+                raise
 
     def withdraw(self,volume,block=True,delay=True):
         if self.app is not None:
@@ -105,15 +119,16 @@ class NE1kSyringePump(SyringePump):
 
     def getRate(self):
         output = self.serial_device.sendCommand('%iRAT\x0D'%self.pumpid)
-        units = output[-3:-1]
+        _, _, data = _parse_reply(output)
+        units = data[-2:]
         if units=='MM':
-            rate = float(output[4:-3])
+            rate = float(data[:-2])
         elif units=='UM':
-            rate = float(output[4:-3])/1000
+            rate = float(data[:-2])/1000
         elif units=='MH':
-            rate = float(output[4:-3])/60
+            rate = float(data[:-2])/60
         elif units=='UH':
-            rate = float(output[4:-3])/60/1000
+            rate = float(data[:-2])/60/1000
         else:
             raise ValueError(f'Rate units not supported in getRate: {units}')
         return rate
@@ -123,7 +138,7 @@ class NE1kSyringePump(SyringePump):
 
     def blockUntilStatusStopped(self,pollingdelay=0.2):
         statuschar = 'X'
-        while statuschar is not 'S':
+        while statuschar != 'S':
             time.sleep(pollingdelay)
             statuschar = self.getStatus()[0]
 
@@ -134,12 +149,11 @@ class NE1kSyringePump(SyringePump):
         '''
 
         dispensed = self.serial_device.sendCommand('%iDIS\x0D'%self.pumpid)
-        # example answer: 10SI0.000W20.00ML
-        statuschar = dispensed[3]
-        infusedvol = float(dispensed[5:10])
-        withdrawnvol = float(dispensed[11:16])
-
-        return(statuschar,infusedvol,withdrawnvol)
+        _, status, data = _parse_reply(dispensed)
+        match = re.fullmatch(r'I(\d*\.?\d+)W(\d*\.?\d+)(?:ML|UL)', data)
+        if match is None:
+            raise SerialCommsException(f"Invalid New Era DIS reply: {dispensed!r}")
+        return status, float(match[1]), float(match[2])
 
 
 

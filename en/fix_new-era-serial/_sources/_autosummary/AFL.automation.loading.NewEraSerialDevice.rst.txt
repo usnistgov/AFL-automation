@@ -1,0 +1,20 @@
+AFL.automation.loading.NewEraSerialDevice
+=========================================
+
+.. automodule:: AFL.automation.loading.NewEraSerialDevice
+
+   
+   .. rubric:: Classes
+
+   .. autosummary::
+   
+      NewEraSerialDevice
+      SerialDevice
+   
+   .. rubric:: Exceptions
+
+   .. autosummary::
+   
+      PumpCommandError
+      SerialCommsException
+   

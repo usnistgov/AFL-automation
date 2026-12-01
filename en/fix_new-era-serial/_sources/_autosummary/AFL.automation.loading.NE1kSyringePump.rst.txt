@@ -1,0 +1,22 @@
+AFL.automation.loading.NE1kSyringePump
+======================================
+
+.. automodule:: AFL.automation.loading.NE1kSyringePump
+
+   
+   .. rubric:: Classes
+
+   .. autosummary::
+   
+      NE1kSyringePump
+      NewEraSerialDevice
+      SyringePump
+   
+   .. rubric:: Exceptions
+
+   .. autosummary::
+   
+      NoDeviceFoundException
+      PumpCommandError
+      SerialCommsException
+   

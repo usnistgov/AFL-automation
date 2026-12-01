@@ -161,8 +161,39 @@ class StopLoadCBv2(SensorCallbackThread):
         self.trigger_on_end = trigger_on_end
         self.instatrigger = instatrigger
 
+    def preclose_stats(self, n):
+        rows = self.poll.read_preclose_capture(n)
+        if len(rows) < n:
+            return None
+        try:
+            values = np.asarray(rows, dtype=float)[:, 1]
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not np.isfinite(values).all():
+            return None
+        mean, std = float(np.mean(values)), float(np.std(values))
+        return (mean, std) if np.isfinite([mean, std]).all() else None
+
+    def preclose_baseline(self, seconds, n):
+        self.poll.begin_preclose_capture()
+        try:
+            time.sleep(seconds)
+            stats = self.preclose_stats(n)
+        finally:
+            self.poll.end_preclose_capture()
+        if stats is None or stats[1] > self.threshold_std:
+            raise RuntimeError('Pre-close baseline has too few finite reads or is unstable.')
+        return stats[0]
+
     def process_signal(self):
-        if ('PROGRESS' in self.loader_comm.getServerState()) and (self.sensorlabel in self.loader_comm.getServerState()): #make sure this sensor is queued for this load
+        loader = self.loader_comm.load_object
+        guard = getattr(loader, '_legacy_detector_context', None)
+        token = guard() if guard is not None else None
+        if guard is not None and token is None:
+            return
+        state = token[1] if token is not None else (self.loader_comm.getServerState() or '')
+        if 'PROGRESS' in state and self.sensorlabel in state:
+            # Legacy callbacks never use or clear the independent pre-close buffer.
             datestr = datetime.datetime.strftime(datetime.datetime.now(),'%y%m%d-%H:%M:%S')
             self.update_status(f'[{datestr}] StopLoad thread starting with data = {self.data} for sensor label = {self.sensorlabel}')
             self.update_status(f'[{datestr}] Detected a load to {self.sensorlabel}...')
@@ -238,7 +269,11 @@ class StopLoadCBv2(SensorCallbackThread):
 
                         self.update_status(f'[{datestr}] waited for {time_to_sleep.total_seconds()} based on elapsed time of {elapsed_time.total_seconds()} and ratio of {self.post_detection_sleep} %')
 
-                    self.loader_comm.stopLoad()
+                    if guard is not None:
+                        if not loader._stop_from_legacy_detector(token, self):
+                            return
+                    else:
+                        self.loader_comm.stopLoad()
                     try:
                         filename = str(self.filepath/str('Sensor-'+datestr+'.txt'))
                         # self.update_status(f'Saving signal data to {filename}')

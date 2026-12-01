@@ -4,9 +4,66 @@ from AFL.automation.loading.SampleCell import SampleCell
 from AFL.automation.APIServer.Driver import Driver
 from collections import defaultdict
 import warnings
+import math
+import threading
+import datetime
 import time
 
 import numpy as np
+
+
+class _SustainedTrigger:
+    """Per-load hysteresis on individual, fresh capture samples."""
+
+    def __init__(self, duration, baseline, entry, period, log):
+        self.duration = duration
+        self.baseline = baseline
+        self.entry = entry
+        self.reset = 0.8 * entry
+        self.max_gap = 3 * period
+        self.log = log
+        self.last = -math.inf
+        self.first = None
+
+    def reject(self, reason):
+        if self.first is not None:
+            self.log(f'Sustained load trigger candidate at {self.first:.3f} s rejected: {reason}.')
+            self.first = None
+
+    def update(self, poll):
+        now, rows = poll.read_fresh_preclose_capture(self.last)
+        if now is None:
+            self.reject('capture inactive')
+            return None
+        voltage = None
+        for stamp, value in rows:
+            if stamp <= self.last:
+                continue
+            if stamp - self.last > self.max_gap + 1e-9:
+                self.reject('gap in sensor reads')
+            self.last = stamp
+            try:
+                value = float(value)
+            except (TypeError, ValueError, OverflowError):
+                value = math.nan
+            if not math.isfinite(value):
+                self.reject('invalid sensor read')
+                continue
+            delta = value - self.baseline
+            if self.first is not None and self.polarity * delta < self.reset:
+                self.reject('return toward baseline or polarity reversal')
+            if self.first is None and abs(delta) >= self.entry:
+                self.first, self.polarity = stamp, 1 if delta > 0 else -1
+                self.log(f'Sustained load trigger first crossing: {stamp:.3f} s at {value:g} V.')
+            voltage = value
+        if now - self.last > self.max_gap + 1e-9:
+            self.reject('sensor evidence stale')
+            return None
+        if (voltage is not None and self.first is not None
+                and self.last - self.first + 1e-9 >= self.duration):
+            return self.first, self.last, voltage
+        return None
+
 
 class PneumaticPressureSampleCell(Driver,SampleCell):
     '''
@@ -70,6 +127,9 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
         self.rinse2_tank_level = rinse2_tank_level
 
         self.loadStoppedExternally = False
+        self._load_lock = threading.RLock()
+        self._load_epoch = 0
+        self._preclose_active = False
         self.state = 'FRESH'
         if 'enable' in self.relayboard.labels.values():
             self.relayboard.setChannels({'enable':True})
@@ -390,20 +450,67 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
 
     @Driver.quickbar(qb={'button_text':'Load Sample',
         'params':{'sampleVolume':{'label':'Sample Volume (mL)','type':'float','default':0.3}}})
-    def loadSample(self,cellname='cell',sampleVolume=None,load_dest_label=''):
+    def loadSample(self,cellname='cell',sampleVolume=None,load_dest_label='', **options):
         '''
         Load a sample into the cell
         
         Params `cellname` and `sampleVolume` are kept for backward compat, but are deprecated and unused.
+        For a static load, opt in with ``preclose_baseline_s`` (seconds),
+        ``sampling_window_reads`` (integer reads), and one exact
+        ``load_dest_label`` matching a running detector. The baseline must
+        be stable before the arm moves. ``sustain_s=0`` uses the rolling
+        mean and standard deviation; a positive duration (seconds, at most
+        10) requires fresh readings to stay past a hysteresis threshold on
+        the same side of the baseline. Omit the baseline and window options
+        and leave sustain unset or zero to use the legacy detector callback.
+
+        The configured pressure timeout still applies. A detector stop or
+        controller completion does not confirm physical sample placement.
         '''
         
         self.log_info(f'loadSample requested: state={self.state}, destination={load_dest_label!r}.')
         if self.state != 'READY':
             self.log_error(f'loadSample rejected: expected READY, current state={self.state}.')
             raise Exception('Tried to load sample but cell not READY.')
+        detector = None
+        sustain = options.pop('sustain_s', 0)
+        if type(sustain) not in (int, float) or not 0 <= sustain <= 10:
+            raise ValueError('Expected 0 <= sustain_s <= 10 seconds.')
+        if options or sustain:
+            detector, seconds, window = self._select_preclose_detector(load_dest_label, options)
+            if sustain and sustain + detector.poll.period >= self.config['load_timeout']:
+                raise ValueError('Static load timeout must exceed sustain_s plus one polling period.')
+        trigger = None
+        with self._load_lock:
+            if self.state != 'READY':
+                raise RuntimeError('Cell is no longer READY.')
+            self._load_epoch += 1
+            self._preclose_active = detector is not None
+            self.state = 'BASELINING BEFORE LOAD' if detector is not None else 'PREPARING TO LOAD'
         started = time.monotonic()
         phase = 'reading load configuration'
+        capture = False
+        source = 'controller_completed'
         try:
+            if detector is not None:
+                phase = 'pre-close baseline'
+                try:
+                    baseline = detector.preclose_baseline(seconds, window)
+                    if not detector.poll.is_alive():
+                        raise RuntimeError('Detector polling stopped during baseline.')
+                    if self.data is not None:
+                        self.data[f'{load_dest_label}_stopper_baseline_voltage'] = baseline
+                        self.data['preclose_baseline_s'] = seconds
+                        self.data['sampling_window_reads'] = window
+                        if sustain:
+                            self.data['sustain_s'] = sustain
+                    if sustain:
+                        trigger = _SustainedTrigger(sustain, baseline, detector.threshold_v_step,
+                                                    detector.poll.period, self.log_info)
+                except (Exception, KeyboardInterrupt):
+                    self.state = 'READY'
+                    raise
+                self.log_info(f'Pre-close baseline for {load_dest_label}: {baseline:g} V.')
             self.log_info(
                 f'loadSample configuration: mode={self.config["load_mode"]}, '
                 f'load_pressure={self.config["load_pressure"]} (controller pressure units), '
@@ -423,10 +530,9 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
             phase = 'closing vent and opening postsample'
             self._set_channels_logged({'piston-vent':False,'postsample':True}, 'loadSample flow path')
             self.loadStoppedExternally = False
-            if load_dest_label == '':
-                self.state = 'LOAD IN PROGRESS'
-            else:
-                self.state = f'LOAD IN PROGRESS to {load_dest_label}'
+            flow_state = f'LOAD IN PROGRESS to {load_dest_label}' if load_dest_label else 'LOAD IN PROGRESS'
+            if detector is None:
+                self.state = flow_state
             phase = 'starting pressure dispense'
             dispense_started = time.monotonic()
             if self.config['load_mode'] == 'static':
@@ -434,7 +540,15 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
                     f'loadSample: starting static dispense at pressure={self.config["load_pressure"]} '
                     f'for up to {self.config["load_timeout"]} s; state={self.state}.'
                 )
-                self.pctrl.timed_dispense(self.config['load_pressure'],self.config['load_timeout'],block=False)
+                if detector is None:
+                    self.pctrl.timed_dispense(self.config['load_pressure'],self.config['load_timeout'],block=False)
+                else:
+                    with self._load_lock:
+                        self.state = flow_state
+                        self.pctrl.timed_dispense(self.config['load_pressure'], self.config['load_timeout'], block=False)
+                        dispense_started = time.monotonic()
+                        detector.poll.begin_preclose_capture()
+                        capture = True
             elif self.config['load_mode'] == 'ramp':
                 self.log_info(
                     f'loadSample: starting ramp from pressure={self.config["load_pressure"]} '
@@ -450,6 +564,33 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
             last_log_time = None
             while(self.pctrl.dispenseRunning() and not self.loadStoppedExternally):
                 elapsed = time.monotonic() - dispense_started
+                if detector is not None:
+                    if trigger is None:
+                        stats = detector.preclose_stats(window)
+                        detected = (stats is not None and stats[1] <= detector.threshold_std
+                                    and abs(stats[0] - baseline) >= detector.threshold_v_step)
+                    else:
+                        confirmed = trigger.update(detector.poll)
+                        detected = confirmed is not None
+                    if detected:
+                        with self._load_lock:
+                            if not self.loadStoppedExternally and self.pctrl.dispenseRunning():
+                                self._stop_active_load('detector')
+                                source = 'detector'
+                                if trigger is None:
+                                    if self.data is not None:
+                                        self.data[f'{load_dest_label}_elapsed_time_at_first_trigger'] = elapsed
+                                        self.data[f'{load_dest_label}_first_trigger_voltage'] = stats[0]
+                                        self.data[f'{load_dest_label}_first_trigger_std'] = stats[1]
+                                else:
+                                    first, stamp, voltage = confirmed
+                                    self.log_info(f'Sustained load trigger confirmed: first crossing {first:.3f} s, '
+                                                  f'confirmation {stamp:.3f} s at {voltage:g} V.')
+                                    if self.data is not None:
+                                        self.data[f'{load_dest_label}_elapsed_time_at_first_trigger'] = first
+                                        self.data[f'{load_dest_label}_elapsed_time_at_confirmed_trigger'] = stamp
+                                        self.data[f'{load_dest_label}_confirmed_trigger_voltage'] = voltage
+                        break
                 if last_log_time is None or elapsed - last_log_time >= 5.0:
                     self.log_info(
                         f'loadSample progress: elapsed={elapsed:.1f} s, '
@@ -460,17 +601,29 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
                     last_log_time = elapsed
                 time.sleep(0.02)
             elapsed = time.monotonic() - dispense_started
-            if self.loadStoppedExternally:
+            if source == 'detector':
+                reason = 'pre-close detector confirmed'
+            elif self.loadStoppedExternally:
                 reason = 'external stop received (sensor or stopLoad request)'
             elif elapsed >= self.config['load_timeout']:
                 reason = 'configured dispense duration elapsed'
             else:
                 reason = 'pressure controller is no longer running'
+            if trigger is not None and source != 'detector':
+                trigger.reject(reason)
             self.log_info(f'loadSample: dispense ended after {elapsed:.1f} s; reason={reason}.')
-            self.loadStoppedExternally = False
+            with self._load_lock:
+                if self.loadStoppedExternally and source != 'detector':
+                    source = 'external'
+                self.state = 'FINISHING LOAD'
+                self.loadStoppedExternally = False
             phase = 'closing postsample after dispense'
             self._set_channels_logged({'postsample':False}, 'loadSample finish')
             self.state = 'LOADED'
+            if detector is not None:
+                detector.poll.end_preclose_capture()
+                capture = False
+                self._record_preclose_trace(detector, source)
             self.log_info(
                 'loadSample: state=LOADED; this records dispense completion and does not verify liquid arrival. '
                 'Waiting 1 s for sensor metadata.'
@@ -486,6 +639,73 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
                 f'{type(exc).__name__}: {exc}'
             )
             raise
+        finally:
+            with self._load_lock:
+                if capture:
+                    detector.poll.end_preclose_capture()
+                self._preclose_active = False
+
+    @Driver.unqueued()
+    def get_load_trigger_capabilities(self):
+        """Read-only wire capabilities; does not check hardware readiness."""
+        return {'sustain_s': {'min': 0, 'max': 10}}
+
+    def _select_preclose_detector(self, label, options):
+        if options.keys() != {'preclose_baseline_s', 'sampling_window_reads'}:
+            raise ValueError('Supply both preclose_baseline_s and sampling_window_reads and no other options.')
+        seconds, n = options['preclose_baseline_s'], options['sampling_window_reads']
+        if (type(seconds) not in (int, float) or not 0 < seconds <= 30
+                or type(n) is not int or not 1 <= n <= 1000):
+            raise ValueError('Expected 0 < preclose_baseline_s <= 30 and integer sampling_window_reads 1–1000.')
+        if not isinstance(label, str) or not label:
+            raise ValueError('Pre-close detection requires a nonempty exact detector label.')
+        matches = [ls for ls in self.load_stopper or [] if ls.sensorlabel == label]
+        if len(matches) != 1:
+            raise ValueError('The pre-close label must match exactly one configured detector.')
+        monitor = matches[0]
+        detector = monitor.stopper
+        if (detector is None or detector.sensorlabel != label or detector.poll is not monitor.poll
+                or not detector.poll.is_alive()):
+            raise RuntimeError('The selected detector has no active polling thread.')
+        min_duration = n * detector.poll.period
+        if not 0 < min_duration <= seconds + 1e-9:
+            raise ValueError('Baseline duration is shorter than the requested window at this polling period.')
+        if self.config['load_mode'] != 'static':
+            raise ValueError('Pre-close detection currently supports static pressure loads only.')
+        timeout = self.config['load_timeout']
+        if not math.isfinite(timeout) or timeout <= min_duration:
+            raise ValueError('Static load timeout must be longer than the sampling window.')
+        if (not math.isfinite(detector.threshold_std) or detector.threshold_std < 0
+                or not math.isfinite(detector.threshold_v_step) or detector.threshold_v_step <= 0):
+            raise ValueError('The selected detector has invalid voltage thresholds.')
+        return detector, seconds, n
+
+    def _record_preclose_trace(self, detector, source):
+        trace = detector.poll.read_preclose_capture()
+        if self.data is not None:
+            self.data['load_stop_source'] = source
+            self.data[f'{detector.sensorlabel}_load_stop_trace'] = np.asarray(trace).reshape(-1, 2)
+        if hasattr(detector, 'filepath'):
+            stamp = datetime.datetime.now().strftime('%y%m%d-%H%M%S-%f')
+            try:
+                np.savetxt(detector.filepath / f'Sensor-{stamp}.txt', trace)
+            except OSError as exc:
+                self.log_warning(f'Could not write pre-close load trace: {exc}')
+        detector.update_status(f'Pre-close load {detector.sensorlabel}: {source}.')
+
+    def _legacy_detector_context(self):
+        with self._load_lock:
+            if self._preclose_active or not self.state.startswith('LOAD IN PROGRESS'):
+                return None
+            return self._load_epoch, self.state
+
+    def _stop_from_legacy_detector(self, token, detector):
+        with self._load_lock:
+            if (token is None or token != self._legacy_detector_context() or self.loadStoppedExternally
+                    or not any(ls.stopper is detector for ls in self.load_stopper or [])):
+                return False
+            self._stop_active_load('external')
+            return True
 
     @Driver.quickbar(qb={'button_text':'Advance Sample',
         'params':{'sampleVolume':{'label':'Sample Volume (mL)','type':'float','default':0.3}}})
@@ -508,7 +728,9 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
         
         if self.state != 'LOADED':
             raise Exception('Tried to advance sample but no sample is loaded.')
-        self.state = 'PREPARING TO Advance'
+        with self._load_lock:
+            self._load_epoch += 1
+            self.state = 'PREPARING TO Advance'
         self.relayboard.setChannels({'postsample':True})
         self.log_info('setting state...')
         if load_dest_label == '':
@@ -532,30 +754,31 @@ class PneumaticPressureSampleCell(Driver,SampleCell):
         self.log_info(f'stopLoad requested: state={self.state}.')
         try:
             if kwargs['secret'] == 'xrays>neutrons':
-                if 'LOAD IN PROGRESS' not in self.state:
+                with self._load_lock:
+                    if self.state.startswith('LOAD IN PROGRESS') and not self.loadStoppedExternally:
+                        return self._stop_active_load('external')
                     self.log_warning(f'stopLoad ignored: no load is in progress; state={self.state}.')
                     warnings.warn('Tried to stop load but load is not in progress. Doing nothing.',stacklevel=2)
                     return 'There is no load running.'
-                else:
-                    self.log_info('stopLoad: stopping pressure controller; requesting pressure=0.')
-                    self.pctrl.stop()
-                    self.log_info('stopLoad: pressure controller stop command completed.')
-                    self._set_channels_logged({'postsample':False}, 'stopLoad')
-                    self.loadStoppedExternally=True
-                    self.log_info('stopLoad: postsample OFF; external stop flag set for the loading workflow.')
-                    if self.data is not None:
-                        self.log_debug(self.data)
-                        try:
-                            self.data['load_stop_source'] = 'external'
-                        except AttributeError:
-                            pass
-                    return 'Load stopped successfully.'
             else:
                 self.log_warning('stopLoad rejected: incorrect stop secret.')
                 return 'Wrong secret.'
         except KeyError:
             self.log_warning('stopLoad rejected: a valid stop secret is required.')
             return 'Need valid secret to stop load.'
+
+    def _stop_active_load(self, source):
+        self.log_info(f'stopLoad ({source}): stopping pressure controller; requesting pressure=0.')
+        self.pctrl.stop()
+        self.log_info('stopLoad: pressure controller stop command completed.')
+        self._set_channels_logged({'postsample':False}, 'stopLoad')
+        self.loadStoppedExternally = True
+        if self.data is not None:
+            try:
+                self.data['load_stop_source'] = source
+            except AttributeError:
+                pass
+        return 'Load stopped successfully.'
 
     @Driver.quickbar(qb={'button_text':'Rinse Cell'})
     def rinseCell(self,cellname='cell'):

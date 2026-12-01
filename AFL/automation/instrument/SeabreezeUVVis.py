@@ -2,7 +2,7 @@
 
 import datetime
 from contextlib import suppress
-from numbers import Real
+from numbers import Integral, Real
 from pathlib import Path
 from typing import List, Optional
 import time
@@ -330,13 +330,18 @@ class SeabreezeUVVis(Driver):
         self.spectrometer.integration_time_micros(integration_time_micros)
         self.log_info("Integration time set to %s seconds." % (integration_time_micros / 1_000_000))
 
-    def _acquire_spectra(self, n_frames: int) -> np.ndarray:
+    def _acquire_spectra(
+        self, n_frames: int, *, uncorrected: bool = False
+    ) -> np.ndarray:
         """Acquire spectra, excluding SeaBreeze's internal dark-reference pixel.
 
         Parameters
         ----------
         n_frames : int
             Number of spectra to acquire.
+        uncorrected : bool, default=False
+            Disable SeaBreeze dark-count and nonlinearity corrections for this
+            acquisition, without changing the configured correction flags.
 
         Returns
         -------
@@ -354,8 +359,8 @@ class SeabreezeUVVis(Driver):
         spectra: List[np.ndarray] = []
         for _ in range(n_frames):
             intensities = self.spectrometer.intensities(
-                correct_dark_counts=self.config["correct_dark_counts"],
-                correct_nonlinearity=self.config["correct_nonlinearity"],
+                correct_dark_counts=False if uncorrected else self.config["correct_dark_counts"],
+                correct_nonlinearity=False if uncorrected else self.config["correct_nonlinearity"],
             )
             spectra.append(intensities[1:])
             delay = self.config["exposure_delay"]
@@ -680,6 +685,63 @@ class SeabreezeUVVis(Driver):
                 self.config[reference_name] = tiled_entry_id
 
     @Driver.queued()
+    def measure_raw(self, n_frames: int = 1, exposure: float = 0.1) -> xr.Dataset:
+        """Acquire raw detector counts without applying or accessing references.
+
+        ``n_frames`` is a positive integer; ``exposure`` is the per-frame
+        integration time in seconds. This command temporarily sets the device
+        exposure and restores the configured exposure after acquisition. It
+        disables both SeaBreeze corrections and does not access the reference,
+        air, or dark spectra. The wavelength axis is uncropped, retaining the
+        same exclusion of the internal dark-reference pixel as ``measure``.
+
+        Returns an xarray dataset with ``all_spectra(frame, wavelength)``,
+        ``spectrum_raw(wavelength)`` (mean), and ``spectrum_raw_std(wavelength)``
+        (population standard deviation), in counts, with wavelength in nm.
+        Queued results use the server's existing dataset storage backend.
+        """
+        if isinstance(n_frames, (bool, np.bool_)) or not isinstance(n_frames, Integral) or n_frames < 1:
+            raise ValueError("n_frames must be a positive integer.")
+        if isinstance(exposure, (bool, np.bool_)) or not isinstance(exposure, Real):
+            raise ValueError("exposure must be a finite positive number of seconds.")
+        try:
+            exposure_us = float(exposure) * 1_000_000
+        except OverflowError as error:
+            raise ValueError("exposure must be representable in microseconds.") from error
+        if not np.isfinite(exposure_us) or exposure_us < 1:
+            raise ValueError("exposure must be finite and at least one microsecond.")
+        exposure_us = int(exposure_us)
+        minimum_us, maximum_us = self.spectrometer.integration_time_micros_limits
+        if not minimum_us <= exposure_us <= maximum_us:
+            raise ValueError(
+                f"exposure must be between {minimum_us / 1_000_000:g} and "
+                f"{maximum_us / 1_000_000:g} seconds for this spectrometer."
+            )
+
+        configured_us = int(1_000_000 * self.config["exposure"])
+        if exposure_us != configured_us:
+            self.spectrometer.integration_time_micros(exposure_us)
+        try:
+            spectra = self._acquire_spectra(n_frames, uncorrected=True)
+        finally:
+            if exposure_us != configured_us:
+                self.spectrometer.integration_time_micros(configured_us)
+
+        return xr.Dataset(
+            data_vars={
+                "all_spectra": (("frame", "wavelength"), spectra, {"units": "counts"}),
+                "spectrum_raw": ("wavelength", spectra.mean(axis=0), {"units": "counts"}),
+                "spectrum_raw_std": ("wavelength", spectra.std(axis=0), {"units": "counts"}),
+            },
+            coords={"wavelength": ("wavelength", self.wavelengths[1:], {"units": "nm"})},
+            attrs={
+                "mode": "measure_raw",
+                "exposure_seconds": exposure_us / 1_000_000,
+                "n_frames": int(n_frames),
+            },
+        )
+
+    @Driver.queued()
     def measure(
         self,
         n_frames: int,
@@ -859,7 +921,11 @@ class SeabreezeUVVis(Driver):
         Returns
         -------
         xarray.Dataset
-            Saved reference spectrum and its standard deviation.
+            Calibration mean and population standard deviation, plus individual
+            ``all_spectra(frame, wavelength)`` frames from the same acquisition.
+            Frames retain the configured SeaBreeze corrections and exclude the
+            internal dark-reference pixel. Queued Tiled results retain all frames;
+            the local calibration archive still contains only the summaries.
         """
         if exposure is not None:
             self.set_exposure(exposure)
@@ -886,11 +952,14 @@ class SeabreezeUVVis(Driver):
         dataset.attrs.update(
             mode="reference",
             reference_name=reference_name,
+            exposure_seconds=int(1_000_000 * self.config["exposure"]) / 1_000_000,
+            n_frames=raw_spectra.shape[0],
         )
         dataset.attrs.update(self._reference_metadata(reference_name))
-        dataset["wavelength"] = ("wavelength", self.wavelengths[1:])
-        dataset["spectrum_raw"] = ("wavelength", spectrum_mean)
-        dataset["spectrum_raw_std"] = ("wavelength", spectrum_std)
+        dataset.coords["wavelength"] = ("wavelength", self.wavelengths[1:], {"units": "nm"})
+        dataset["all_spectra"] = (("frame", "wavelength"), raw_spectra, {"units": "counts"})
+        dataset["spectrum_raw"] = ("wavelength", spectrum_mean, {"units": "counts"})
+        dataset["spectrum_raw_std"] = ("wavelength", spectrum_std, {"units": "counts"})
         return dataset
 
     @Driver.unqueued()

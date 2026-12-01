@@ -281,7 +281,8 @@ def test_reference_path_accepts_an_absolute_custom_location(tmp_path):
 
 def test_save_reference_path_uses_existing_reference_filename(tmp_path):
     driver = object.__new__(SeabreezeUVVis)
-    driver.config = {"reference": str(tmp_path / "uvvis" / "reference_spectrum.npz")}
+    driver.config = {"reference": str(tmp_path / "uvvis" / "reference_spectrum.npz"),
+                     "exposure": 0.2}
     driver._reference_cache = {}
     driver._reference_directory = tmp_path / "uvvis"
     driver.wavelengths = np.array([0.0, 400.0, 500.0])
@@ -295,6 +296,9 @@ def test_save_reference_path_uses_existing_reference_filename(tmp_path):
     assert driver.config["reference"] == str(expected_path)
     assert expected_path.is_file()
     assert dataset.attrs["reference_path"] == str(expected_path)
+    assert dataset.attrs["exposure_seconds"] == 0.2
+    assert dataset.attrs["n_frames"] == 1
+    np.testing.assert_array_equal(dataset.all_spectra, [[10.0, 20.0]])
     assert str(expected_path) in log_messages[-1]
 
 

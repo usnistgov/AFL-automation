@@ -1,4 +1,5 @@
 import logging
+import threading
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -189,6 +190,9 @@ def flow_cell(clock):
     cell._USE_DOOR_INTERLOCK = False
     cell._USE_ARM_LIMITS = False
     cell.loadStoppedExternally = False
+    cell._load_lock = threading.RLock()
+    cell._load_epoch = 0
+    cell._preclose_active = False
     cell.load_stopper = []
     channels = dict.fromkeys(
         ["piston-vent", "postsample", "arm-up", "arm-down", "rinse1", "rinse2", "blow"],

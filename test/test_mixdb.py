@@ -5,7 +5,7 @@ import pytest
 from tiled.client.container import Container
 
 from AFL.automation.APIServer.data.TiledClients.CatalogOfAFLEvents import CatalogOfAFLEvents
-from AFL.automation.mixcalc.MixDB import MixDB, Tiled_DBEngine
+from AFL.automation.mixcalc.MixDB import MixDB, Pandas_DBEngine, Tiled_DBEngine
 from AFL.automation.shared.exceptions import NotFoundError
 
 
@@ -120,6 +120,35 @@ def test_list_components_omits_missing_values(mixdb):
     assert 'formula' not in h2o
     assert 'density' not in nacl
     assert 'formula' not in nacl
+
+
+def test_mixdb_accepts_a_dataframe(mixdb_df):
+    assert isinstance(mixdb_df.engine, Pandas_DBEngine)
+    component = mixdb_df.get_component(name='H2O')
+    assert component['name'] == 'H2O'
+    assert component['density'] == '1.0 g/ml'
+
+
+def test_mixdb_reads_back_a_json_file(mixdb_df, tmp_path):
+    json_path = tmp_path / 'components.json'
+    mixdb_df.engine.write(str(json_path), writer='json')
+
+    reloaded = MixDB(json_path)
+    assert isinstance(reloaded.engine, Pandas_DBEngine)
+    component = reloaded.get_component(name='Hexanes')
+    assert component['density'] == '661 kg/m^3'
+    assert component['formula'] == 'C6H14'
+
+
+def test_mixdb_reads_back_a_csv_file(mixdb_df, tmp_path):
+    csv_path = tmp_path / 'components.csv'
+    mixdb_df.engine.write(str(csv_path), writer='csv')
+
+    reloaded = MixDB(csv_path)
+    assert isinstance(reloaded.engine, Pandas_DBEngine)
+    component = reloaded.get_component(name='Hexanes')
+    assert component['density'] == '661 kg/m^3'
+    assert component['formula'] == 'C6H14'
 
 
 def test_catalog_of_afl_events_string_lookup_uses_container_getitem(monkeypatch):

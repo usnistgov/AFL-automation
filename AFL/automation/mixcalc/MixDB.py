@@ -24,7 +24,7 @@ class MixDB:
             db_spec = self.default_local_spec
 
         self.db_spec = db_spec
-        if db_spec == self.default_local_spec:
+        if isinstance(db_spec, pathlib.Path) and db_spec == self.default_local_spec:
             self.engine = _get_default_engine_with_tiled_fallback(db_spec)
         else:
             self.engine = _get_engine(db_spec)
@@ -221,7 +221,7 @@ class Pandas_DBEngine(DBEngine):
 
     @staticmethod
     def read_csv(db_spec):
-        dataframe = pd.read_csv(db_spec,sep=',').T
+        dataframe = pd.read_csv(db_spec,sep=',',index_col=0).T
         return Pandas_DBEngine(dataframe)
 
     @staticmethod
@@ -675,9 +675,9 @@ def _get_engine(db_spec: str | pathlib.Path | pd.DataFrame) -> DBEngine:
         db = Pandas_DBEngine(db_spec)
     elif '.config.json' in str(db_spec):
         db = PersistentConfig_DBEngine(str(db_spec))
-    elif db_spec.suffix == 'json':
+    elif db_spec.suffix == '.json':
         db = Pandas_DBEngine.read_json(db_spec)
-    elif db_spec.suffix == 'csv':
+    elif db_spec.suffix == '.csv':
         db = Pandas_DBEngine.read_csv(db_spec)
     elif str(db_spec).startswith("http"):
         _, api_key = _read_global_tiled_config()

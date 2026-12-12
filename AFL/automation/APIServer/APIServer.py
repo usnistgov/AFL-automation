@@ -5,7 +5,7 @@ from jinja2 import ChoiceLoader, FileSystemLoader
 
 #authentication module
 from flask_jwt_extended import (
-    JWTManager, jwt_required, create_access_token,
+    JWTManager, verify_jwt_in_request, create_access_token,
     create_refresh_token,
     get_jwt_identity, set_access_cookies,
     set_refresh_cookies, unset_jwt_cookies
@@ -36,6 +36,7 @@ from AFL.automation.shared import serialization
 
 import warnings
 import functools
+from hmac import compare_digest
 
 try:
 #this import block is all for the web-ui unqueued rendering code
@@ -59,6 +60,20 @@ try:
 except (ModuleNotFoundError,ImportError):
     warnings.warn('Could not import zeroconf! Network autodiscovery will not work on this server.',stacklevel=2)
     _ADVERTISE_ZEROCONF=False
+
+def _auth_unavailable():
+    return jsonify({'msg': 'API authentication is not configured'}), 503
+
+
+def _auth_required(method):
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        if not self._auth_enabled:
+            return _auth_unavailable()
+        verify_jwt_in_request()
+        return method(self, *args, **kwargs)
+    return wrapped
+
 
 class APIServer:
     def __init__(self,name,data = None,experiment='Development',contact='tbm@nist.gov',index_template='server_page/index.html',new_index_template='server_page/index-new.html',plot_template='simple-bokeh.html',afl_home=None):
@@ -93,12 +108,32 @@ class APIServer:
         self.init_logging()
 
         self.queue_daemon = None
-        self.app.config['JWT_SECRET_KEY'] = '03570' #hide the secret?
-        self.app.config['JWT_ACCESS_TOKEN_EXPIRES'] = False
+        self._configure_auth()
         self.jwt = JWTManager(self.app)
 
         # CORS may have to come after JWTManager
         self.cors = CORS(self.app)
+
+    def _configure_auth(self):
+        names = ('AFL_API_JWT_SECRET_KEY', 'AFL_API_USERNAME', 'AFL_API_PASSWORD')
+        values = [os.environ.get(name) for name in names]
+        self._auth_enabled = any(value is not None for value in values)
+        if not self._auth_enabled:
+            self.app.logger.warning(
+                'API authentication is not configured; login and JWT-protected routes are disabled.'
+            )
+            return
+
+        for name, value in zip(names, values):
+            if not value or not value.strip():
+                raise ValueError(f'{name} must be set when API authentication is configured')
+        key, username, password = values
+        if len(key.encode('utf-8')) < 32:
+            raise ValueError('AFL_API_JWT_SECRET_KEY must be at least 32 bytes')
+        self.app.config['JWT_SECRET_KEY'] = key
+        self.app.config['JWT_ACCESS_TOKEN_EXPIRES'] = datetime.timedelta(minutes=15)
+        self._auth_username = username.encode('utf-8')
+        self._auth_password = password.encode('utf-8')
 
     def _serve_apps_static(self, filename):
         return send_from_directory(self.apps_path, filename)
@@ -587,7 +622,7 @@ class APIServer:
     def get_queue_iteration(self):
         return jsonify(self.task_queue.iterationid()),200
 
-    @jwt_required()
+    @_auth_required
     def deposit_obj(self):
         '''
         Store an object named obj in the driver's dropbox
@@ -610,7 +645,7 @@ class APIServer:
         self.driver.dropbox[uid] = obj
         return uid,200
 
-    @jwt_required()
+    @_auth_required
     def retrieve_obj(self):
         '''
         Retrieve an object from the driver's dropbox
@@ -688,7 +723,7 @@ class APIServer:
         }), 500
 
 
-    @jwt_required()
+    @_auth_required
     def set_driver_object(self):
         task = request.json
         user = get_jwt_identity()
@@ -698,7 +733,7 @@ class APIServer:
             setattr(self.driver,name,obj)
         return 'Success!',200
 
-    @jwt_required()
+    @_auth_required
     def get_driver_object(self):
         task = request.json
         user = get_jwt_identity()
@@ -707,7 +742,7 @@ class APIServer:
         result = serialization.serialize(result)
         return jsonify({'obj':result}),200
 
-    @jwt_required()
+    @_auth_required
     def enqueue(self):
         task = request.json
         if 'queue_loc' in task:
@@ -731,7 +766,7 @@ class APIServer:
 
         return str(package['uuid']),200
 
-    @jwt_required()
+    @_auth_required
     def reorder_queue(self):
         data = request.json
         prior_state = data['prior_state']
@@ -768,7 +803,7 @@ class APIServer:
         
         return 'Success',200
         
-    @jwt_required()
+    @_auth_required
     def remove_items(self):
         items = request.json
         for i in range(len(items)):
@@ -784,13 +819,13 @@ class APIServer:
                 break
         return pos
 
-    @jwt_required()
+    @_auth_required
     def remove_item(self):
         uuid=request.json['uuid']
         self.task_queue.remove(self._uuid_to_qpos(uuid))
         return 'Success',200
 
-    @jwt_required()
+    @_auth_required
     def move_item(self):
         uuid = request.json['uuid']
         pos = request.json['pos']
@@ -833,30 +868,30 @@ class APIServer:
         return 'Success',200
 
     def login(self):
-        if not request.is_json:
-            return jsonify({"msg": "Missing JSON in request"}), 400
+        if not self._auth_enabled:
+            return _auth_unavailable()
 
-        username = request.json.get('username', None)
-        if username is None:
-            return jsonify({"msg": "Missing username parameter"}), 400
-
-        password = request.json.get('password', None)
-        if password is None:
-            return jsonify({"msg": "Missing password parameter"}), 400
-
-        if password != 'domo_arigato':
-            return jsonify({"msg": "Bad password"}), 401
-
-        # Identity can be any data that is json serializable
-        #expires = datetime.timedelta(days=1)
-        self.app.logger.info(f'Creating login token for user {username}')
-        token = create_access_token(identity=username)#,expires=expires)
-
+        credentials = request.get_json(silent=True)
+        if not isinstance(credentials, dict):
+            return jsonify({'msg': 'Expected a JSON object with username and password'}), 400
+        username = credentials.get('username')
+        password = credentials.get('password')
+        if not isinstance(username, str) or not username.strip():
+            return jsonify({'msg': 'Missing or invalid username'}), 400
+        if not isinstance(password, str) or not password.strip():
+            return jsonify({'msg': 'Missing or invalid password'}), 400
         try:
-            #sometimes the token comes as a bytestring, possible due to different versions of jwt
-            token = token.decode('utf8')
-        except AttributeError:
-            pass
+            username_matches = compare_digest(username.encode('utf-8'), self._auth_username)
+            password_matches = compare_digest(password.encode('utf-8'), self._auth_password)
+        except UnicodeEncodeError:
+            return jsonify({'msg': 'Invalid credentials encoding'}), 400
+        if not (username_matches and password_matches):
+            return jsonify({'msg': 'Invalid username or password'}), 401
+
+        self.app.logger.info('API login successful')
+        token = create_access_token(identity=username)
+        if isinstance(token, bytes):
+            token = token.decode('utf-8')
         return jsonify(token=token), 200
 
     def get_server_time(self):
@@ -864,7 +899,7 @@ class APIServer:
         return now
 
 
-    @jwt_required()
+    @_auth_required
     def login_test(self):
         username = get_jwt_identity()
         self.app.logger.info(f'Login test for {username} successful')

@@ -61,6 +61,10 @@ def _parse_quantity_value(value) -> float:
     raise ValueError(f"Unsupported quantity value: {value!r}")
 
 
+OFFLINE_API_USERNAME = 'Orchestrator'  # Identity used by OrchestratorDriver.
+OFFLINE_API_PASSWORD = "closed-loop-test-only-password"
+
+
 class LocalClient:
     registry = {}
 
@@ -82,7 +86,7 @@ class LocalClient:
     def login(self, username, populate_commands=True):
         response = self._client.post(
             "/login",
-            json={"username": username, "password": "domo_arigato"},
+            json={"username": username, "password": OFFLINE_API_PASSWORD},
         )
         assert response.status_code == 200, response.get_data(as_text=True)
         self.token = response.get_json()["token"]
@@ -269,6 +273,10 @@ def isolated_closed_loop(tmp_path, monkeypatch):
     afl_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AFL_HOME", str(afl_home))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # All local services share one configured identity in this test.
+    monkeypatch.setenv("AFL_API_USERNAME", OFFLINE_API_USERNAME)
+    monkeypatch.setenv("AFL_API_PASSWORD", OFFLINE_API_PASSWORD)
+    monkeypatch.setenv("AFL_API_JWT_SECRET_KEY", "closed-loop-test-only-signing-key-do-not-deploy")
 
     if not hasattr(werkzeug, "__version__"):
         monkeypatch.setattr(werkzeug, "__version__", "patched-for-tests", raising=False)
@@ -369,7 +377,7 @@ def isolated_closed_loop(tmp_path, monkeypatch):
     def make_client(endpoint_name):
         host, port = endpoints[endpoint_name]
         client = LocalClient(host, port=port)
-        client.login("TestUser")
+        client.login(OFFLINE_API_USERNAME)
         return client
 
     orchestrator_client = make_client("orchestrator")

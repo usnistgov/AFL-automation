@@ -14,7 +14,7 @@ class Client:
     those requests.  It is intended to be used as a client to the APIServer class.
     '''
 
-    def __init__(self,ip=None,port='5000',username=None,interactive=False):
+    def __init__(self,ip=None,port='5000',username=None,interactive=False,*,password=None):
         if ip is None:
             raise ValueError('ip (server address) must be specified')
         #trim trailing slash if present
@@ -37,7 +37,10 @@ class Client:
             #Client.ui = AFL.automation.shared.widgetui.client_construct_ui
             setattr(Client,'ui',AFL.automation.shared.widgetui.client_construct_ui)
         if username is not None:
-            self.login(username)
+            if password is None:
+                self.login(username)
+            else:
+                self.login(username, password=password)
 
 
     @classmethod
@@ -56,12 +59,18 @@ class Client:
             logging.error(response.content)
             return False
 
-    def login(self,username,populate_commands=True):
+    def login(self, username, populate_commands=True, *, password=None):
+        """Log in with an explicit password or AFL_CLIENT_PASSWORD."""
+        if password is None:
+            password = os.environ.get('AFL_CLIENT_PASSWORD')
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError('A non-empty API username is required')
+        if not isinstance(password, str) or not password.strip():
+            raise ValueError('Set AFL_CLIENT_PASSWORD or pass password= to Client.login')
         url = self.url + '/login'
-        response = requests.post(url,json={'username':username,'password':'domo_arigato'})
-        if not (response.status_code == 200):
-            raise RuntimeError(f'Client login failed with status code {response.status_code}:\n{response.content}')
-        # headers should be included in all HTTP requests 
+        response = requests.post(url, json={'username': username, 'password': password})
+        if response.status_code != 200:
+            raise RuntimeError(f'Login failed with HTTP status {response.status_code}')
         self.token  = response.json()['token']
         self.headers = {'Authorization':'Bearer {}'.format(self.token)}
         if populate_commands:
